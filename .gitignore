@@ -1,0 +1,6 @@
+backend/target/
+backend/config/
+.env
+*.iml
+.idea/
+.vscode/

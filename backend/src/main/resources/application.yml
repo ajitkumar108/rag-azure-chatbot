@@ -1,0 +1,34 @@
+spring:
+  application:
+    name: rag-azure-backend
+  threads:
+    virtual:
+      enabled: true
+  servlet:
+    multipart:
+      max-file-size: 20MB
+      max-request-size: 50MB
+  ai:
+    openai:
+      api-key: ${OPENAI_API_KEY}
+      chat:
+        model: ${CHAT_MODEL:gpt-4o-mini}
+      embedding:
+        model: ${EMBEDDING_MODEL:text-embedding-3-small}
+
+app:
+  cors:
+    # Which websites may call this API. "*" is fine for local development.
+    allowed-origins: ${CORS_ORIGINS:*}
+  azure-search:
+    endpoint: ${AZURE_SEARCH_ENDPOINT}      # https://<your-service>.search.windows.net
+    api-key: ${AZURE_SEARCH_API_KEY}        # admin key from Azure portal > Keys
+    index-name: ${AZURE_SEARCH_INDEX:rag-chatbot-index}
+  rag:
+    top-k: 5                   # chunks retrieved per question
+    similarity-threshold: 0.0  # 0 = no cut-off. Raise (e.g. 0.7) to ignore weak matches
+    history-turns: 6           # previous chat messages sent to the model
+
+logging:
+  level:
+    com.example.ragazure: INFO

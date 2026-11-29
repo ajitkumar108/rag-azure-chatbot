@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Document Chatbot</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div class="app">
+
+    <!-- Left: upload documents -->
+    <aside class="sidebar">
+      <h1>Document Chatbot</h1>
+      <p class="muted small">Upload PDF, DOCX, TXT or MD files, then ask questions about them.</p>
+
+      <form id="upload-form" class="upload">
+        <input id="file" type="file" accept=".pdf,.docx,.txt,.md" multiple required>
+        <button type="submit" id="upload-btn" class="primary">Upload and index</button>
+      </form>
+      <p id="upload-status" class="small muted" role="status"></p>
+
+      <h2>Uploaded in this browser</h2>
+      <ul id="docs" class="docs"></ul>
+      <p id="docs-empty" class="muted small">Nothing uploaded yet.</p>
+    </aside>
+
+    <!-- Right: chat -->
+    <main class="chat">
+      <header class="chat-head">
+        <span>Ask your documents</span>
+        <button id="new-chat" type="button">New chat</button>
+      </header>
+
+      <div id="messages" class="messages" aria-live="polite">
+        <p class="muted intro">Upload a document on the left, then ask a question below. Answers show the passages they came from.</p>
+      </div>
+
+      <form id="chat-form" class="composer">
+        <input id="question" type="text" maxlength="2000" placeholder="Type your question" required autocomplete="off">
+        <button type="submit" id="ask-btn" class="primary">Send</button>
+      </form>
+    </main>
+
+  </div>
+
+  <script src="config.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
