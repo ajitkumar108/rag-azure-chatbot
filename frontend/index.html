@@ -1,47 +1,119 @@
+
 <!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Document Chatbot</title>
+  <meta name="theme-color" content="#f7f8fc">
+  <title>RAG Workspace</title>
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
   <div class="app">
 
-    <!-- Left: upload documents -->
+    <!-- Left sidebar: chat sessions -->
     <aside class="sidebar">
-      <h1>Document Chatbot</h1>
-      <p class="muted small">Upload PDF, DOCX, TXT or MD files, then ask questions about them.</p>
-
-      <form id="upload-form" class="upload">
-        <input id="file" type="file" accept=".pdf,.docx,.txt,.md" multiple required>
-        <button type="submit" id="upload-btn" class="primary">Upload and index</button>
-      </form>
-      <p id="upload-status" class="small muted" role="status"></p>
-
-      <h2>Uploaded in this browser</h2>
-      <ul id="docs" class="docs"></ul>
-      <p id="docs-empty" class="muted small">Nothing uploaded yet.</p>
-    </aside>
-
-    <!-- Right: chat -->
-    <main class="chat">
-      <header class="chat-head">
-        <span>Ask your documents</span>
-        <button id="new-chat" type="button">New chat</button>
-      </header>
-
-      <div id="messages" class="messages" aria-live="polite">
-        <p class="muted intro">Upload a document on the left, then ask a question below. Answers show the passages they came from.</p>
+      <div class="brand">
+        <div class="brand-icon">R</div>
+        <div>
+          <h1>RAG Workspace</h1>
+          <span>Document intelligence</span>
+        </div>
       </div>
 
-      <form id="chat-form" class="composer">
-        <input id="question" type="text" maxlength="2000" placeholder="Type your question" required autocomplete="off">
-        <button type="submit" id="ask-btn" class="primary">Send</button>
-      </form>
-    </main>
+      <button id="new-chat" class="new-chat-btn" type="button">
+        <span class="plus">+</span>
+        <span>New conversation</span>
+      </button>
 
+      <div class="history-heading">
+        <span>YOUR CONVERSATIONS</span>
+      </div>
+
+      <div id="sessions" class="sessions"></div>
+
+      <div class="sidebar-footer">
+        <div class="status-dot"></div>
+        <div>
+          <strong>Workspace ready</strong>
+          <span>Connected to your RAG backend</span>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Main chat workspace -->
+    <main class="chat">
+      <header class="chat-head">
+        <div class="chat-heading">
+          <span class="heading-label">DOCUMENT ASSISTANT</span>
+          <h2 id="chat-title">New conversation</h2>
+        </div>
+
+        <div class="header-actions">
+          <span id="document-status" class="document-status">No documents uploaded</span>
+          <button id="theme-toggle" class="theme-toggle" type="button"
+                  aria-label="Switch color theme" title="Switch theme">
+            <span id="theme-icon">☾</span>
+          </button>
+        </div>
+      </header>
+
+      <section id="messages" class="messages" aria-live="polite">
+        <div class="welcome intro">
+          <div class="welcome-icon">✦</div>
+          <p class="eyebrow">YOUR DOCUMENTS, UNDERSTOOD</p>
+          <h2>What would you like to know?</h2>
+          <p class="welcome-description">
+            Upload your documents and ask questions. I'll retrieve relevant
+            information and provide answers with source references.
+          </p>
+
+          <div class="suggestions">
+            <button type="button" class="suggestion"
+                    data-question="Summarize the key points in my documents.">
+              <span>↗</span> Summarize my documents
+            </button>
+            <button type="button" class="suggestion"
+                    data-question="What are the most important topics in the documents?">
+              <span>⌕</span> Find important topics
+            </button>
+            <button type="button" class="suggestion"
+                    data-question="Explain the main concepts in simple language.">
+              <span>✧</span> Explain key concepts
+            </button>
+          </div>
+        </div>
+      </section>
+
+      <div class="composer-area">
+        <p id="upload-status" class="upload-status" role="status"></p>
+
+        <form id="chat-form" class="composer">
+          <input id="file" type="file"
+                 accept=".pdf,.docx,.txt,.md" multiple hidden>
+
+          <button id="attach-btn" class="attach-btn" type="button"
+                  title="Upload documents" aria-label="Upload documents">
+            <span>＋</span>
+          </button>
+
+          <input id="question" type="text" maxlength="2000"
+                 placeholder="Ask anything about your documents..."
+                 autocomplete="off">
+
+          <button type="submit" id="ask-btn" class="send-btn"
+                  aria-label="Send message" title="Send message">
+            <span>↑</span>
+          </button>
+        </form>
+
+        <p class="composer-hint">
+          <span>PDF</span> · <span>DOCX</span> · <span>TXT</span> · <span>MD</span>
+          <span class="hint-divider">|</span>
+          AI-generated answers may require verification.
+        </p>
+      </div>
+    </main>
   </div>
 
   <script src="config.js"></script>
