@@ -17,18 +17,21 @@ import java.util.List;
 @Configuration
 public class AzureSearchConfig {
 
-    /** Our own embedding model: same URL and header as the working PowerShell call. */
     @Bean
     @Primary
-    EmbeddingModel foundryEmbeddingModel(@Value("${spring.ai.openai.base-url}") String baseUrl,
-                                         @Value("${spring.ai.openai.api-key}") String apiKey,
-                                         @Value("${app.embedding-model:text-embedding-3-small}") String model) {
+    EmbeddingModel foundryEmbeddingModel(
+            @Value("${spring.ai.openai.base-url}") String baseUrl,
+            @Value("${spring.ai.openai.api-key}") String apiKey,
+            @Value("${app.embedding-model:text-embedding-3-small}") String model) {
+
         return new FoundryEmbeddingModel(baseUrl, apiKey, model);
     }
 
     @Bean
-    SearchIndexClient searchIndexClient(@Value("${app.azure-search.endpoint}") String endpoint,
-                                        @Value("${app.azure-search.api-key}") String apiKey) {
+    SearchIndexClient searchIndexClient(
+            @Value("${app.azure-search.endpoint}") String endpoint,
+            @Value("${app.azure-search.api-key}") String apiKey) {
+
         return new SearchIndexClientBuilder()
                 .endpoint(endpoint)
                 .credential(new AzureKeyCredential(apiKey))
@@ -36,13 +39,18 @@ public class AzureSearchConfig {
     }
 
     @Bean
-    VectorStore vectorStore(SearchIndexClient searchIndexClient,
-                            EmbeddingModel embeddingModel,
-                            @Value("${app.azure-search.index-name}") String indexName) {
+    VectorStore vectorStore(
+            SearchIndexClient searchIndexClient,
+            EmbeddingModel embeddingModel,
+            @Value("${app.azure-search.index-name}") String indexName) {
+
         return AzureVectorStore.builder(searchIndexClient, embeddingModel)
                 .indexName(indexName)
                 .initializeSchema(true)
-                .filterMetadataFields(List.of(MetadataField.text("source")))
+                .filterMetadataFields(List.of(
+                        MetadataField.text("source"),
+                        MetadataField.text("sessionId")
+                ))
                 .build();
     }
 }

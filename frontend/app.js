@@ -1,704 +1,872 @@
+/* =====================================================
+   RAG WORKSPACE - APP.JS
+   Plain JavaScript frontend. No framework, no build step.
 
-// RAG Workspace frontend
-// Existing Spring Boot endpoints remain unchanged:
-// POST   /api/documents
-// DELETE /api/documents?source=
-// POST   /api/chat/stream
+   Every conversation (session) has its own id, its own messages and its own documents.
+   The id is sent with every request, so the backend keeps conversations completely separate:
+     POST   /api/documents            upload a file into ONE conversation
+     DELETE /api/documents            remove one file from ONE conversation
+     POST   /api/chat/stream          ask a question inside ONE conversation (answer streams back)
+     DELETE /api/sessions/{id}        delete everything a conversation uploaded
+===================================================== */
 
 const API = window.APP_CONFIG.API_BASE;
 const $ = (selector) => document.querySelector(selector);
 
-const SESSIONS_KEY = 'rag-chat-sessions';
-const ACTIVE_SESSION_KEY = 'rag-active-session';
-const THEME_KEY = 'rag-theme';
-const DOCS_KEY = 'docs';
+const STORAGE_KEY = "rag-workspace-sessions";
+const THEME_KEY = "rag-workspace-theme";
+const SEARCHING_TEXT = "Searching your documents...";
 
 let sessions = loadSessions();
-let currentSessionId = localStorage.getItem(ACTIVE_SESSION_KEY);
-let history = [];
-let isUploading = false;
-let isAsking = false;
+let activeSessionId = null;
+let sending = false;
 
-/* ---------------- Storage helpers ---------------- */
+/* =====================================================
+   HELPERS
+===================================================== */
+
+/* crypto.randomUUID only exists on https or localhost, so keep a fallback. */
+function newId() {
+    if (window.crypto && typeof crypto.randomUUID === "function") {
+        return crypto.randomUUID();
+    }
+    return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, (c) => {
+        const r = (Math.random() * 16) | 0;
+        return (c === "x" ? r : (r & 0x3) | 0x8).toString(16);
+    });
+}
+
+function formatDateTime(timestamp) {
+    if (!timestamp) return "";
+    const date = new Date(timestamp);
+    if (Number.isNaN(date.getTime())) return "";
+    return date.toLocaleString(undefined, {
+        day: "2-digit",
+        month: "short",
+        year: "numeric",
+        hour: "2-digit",
+        minute: "2-digit"
+    });
+}
+
+async function errorText(response) {
+    try {
+        const body = await response.json();
+        return body.error || body.message || response.statusText;
+    } catch {
+        return response.statusText || "Request failed";
+    }
+}
+
+/* =====================================================
+   STORAGE AND SESSION HELPERS
+===================================================== */
 
 function loadSessions() {
-  try {
-    const saved = JSON.parse(localStorage.getItem(SESSIONS_KEY) || '[]');
-    return Array.isArray(saved) ? saved : [];
-  } catch {
-    return [];
-  }
+    try {
+        const data = JSON.parse(localStorage.getItem(STORAGE_KEY) || "[]");
+        if (!Array.isArray(data)) return [];
+
+        /* A page refresh during an upload leaves a document stuck on "uploading". */
+        data.forEach((session) => {
+            (session.docs || []).forEach((doc) => {
+                if (doc.status === "uploading" || doc.status === "indexing") {
+                    doc.status = "error";
+                    doc.statusText = "Interrupted. Remove it and upload again.";
+                }
+            });
+        });
+        return data;
+    } catch {
+        return [];
+    }
 }
 
 function saveSessions() {
-  localStorage.setItem(SESSIONS_KEY, JSON.stringify(sessions));
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(sessions));
 }
 
-function loadDocs() {
-  try {
-    return JSON.parse(localStorage.getItem(DOCS_KEY) || '[]');
-  } catch {
-    return [];
-  }
+function currentSession() {
+    return sessions.find((session) => session.id === activeSessionId);
 }
 
-function saveDocs(docs) {
-  localStorage.setItem(DOCS_KEY, JSON.stringify(docs));
-}
-
-function createId() {
-  return Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
-}
-
-function getCurrentSession() {
-  return sessions.find((s) => s.id === currentSessionId);
+function findSession(sessionId) {
+    return sessions.find((session) => session.id === sessionId);
 }
 
 function createSession() {
-  const session = {
-    id: createId(),
-    title: 'New conversation',
-    updatedAt: Date.now(),
-    messages: []
-  };
+    const session = {
+        id: newId(),
+        title: "New conversation",
+        messages: [],
+        docs: [],
+        createdAt: new Date().toISOString()
+    };
 
-  sessions.unshift(session);
-  currentSessionId = session.id;
-  localStorage.setItem(ACTIVE_SESSION_KEY, currentSessionId);
-  history = [];
+    sessions.unshift(session);
+    activeSessionId = session.id;
 
-  saveSessions();
-  renderSessions();
-  renderCurrentSession();
+    saveSessions();
+    renderAll();
 
-  return session;
+    return session;
 }
 
-function saveCurrentSession() {
-  const session = getCurrentSession();
-  if (!session) return;
+async function deleteSession(sessionId) {
+    const session = findSession(sessionId);
+    if (!session) return;
 
-  session.messages = history;
-  session.updatedAt = Date.now();
+    if (sending && sessionId === activeSessionId) {
+        alert("Please wait for the current answer to finish.");
+        return;
+    }
 
-  saveSessions();
-  renderSessions();
+    if (!confirm(`Delete "${session.title}" and its documents?`)) return;
+
+    /* Only ask the server when something was actually indexed in this conversation. */
+    const hasIndexedDocs = (session.docs || []).some((doc) => doc.status === "done");
+
+    if (hasIndexedDocs) {
+        try {
+            const response = await fetch(
+                `${API}/api/sessions/${encodeURIComponent(sessionId)}`,
+                { method: "DELETE" }
+            );
+            if (!response.ok) {
+                throw new Error(await errorText(response));
+            }
+        } catch (error) {
+            alert("Could not delete this conversation's documents from the server. Please try again.\n" + (error.message || ""));
+            return;
+        }
+    }
+
+    sessions = sessions.filter((item) => item.id !== sessionId);
+    saveSessions();
+
+    if (sessions.length === 0) {
+        createSession();
+        return;
+    }
+
+    if (activeSessionId === sessionId) {
+        activeSessionId = sessions[0].id;
+    }
+    renderAll();
 }
 
-function updateSessionTitle(question) {
-  const session = getCurrentSession();
-  if (!session || session.messages.length > 1) return;
-
-  session.title = question.length > 35
-    ? question.slice(0, 35) + '...'
-    : question;
-
-  saveSessions();
-}
-
-/* ---------------- General helpers ---------------- */
-
-async function errorText(res) {
-  try {
-    const body = await res.json();
-    return body.error || body.message || res.statusText;
-  } catch {
-    return res.statusText || 'Request failed';
-  }
-}
-
-function networkMessage() {
-  return 'Cannot reach the backend at ' + API + '. Is it running?';
-}
-
-function setUploadStatus(message, isError = false) {
-  const status = $('#upload-status');
-  status.textContent = message;
-  status.classList.toggle('error-status', isError);
-}
-
-function updateDocumentStatus() {
-  const docs = loadDocs();
-  const total = docs.length;
-  const status = $('#document-status');
-
-  status.textContent = total === 0
-    ? 'No documents uploaded'
-    : total + (total === 1 ? ' document indexed' : ' documents indexed');
-}
-
-/* ---------------- Theme ---------------- */
-
-function applyTheme(theme) {
-  document.documentElement.dataset.theme = theme;
-  $('#theme-icon').textContent = theme === 'dark' ? '☀' : '☾';
-
-  $('#theme-toggle').title =
-    theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode';
-
-  localStorage.setItem(THEME_KEY, theme);
-}
-
-function initializeTheme() {
-  const savedTheme = localStorage.getItem(THEME_KEY) || 'light';
-  applyTheme(savedTheme);
-}
-
-$('#theme-toggle').addEventListener('click', () => {
-  const current = document.documentElement.dataset.theme || 'light';
-  applyTheme(current === 'light' ? 'dark' : 'light');
-});
-
-/* ---------------- Session sidebar ---------------- */
+/* =====================================================
+   SIDEBAR - CONVERSATIONS
+===================================================== */
 
 function renderSessions() {
-  const container = $('#sessions');
-  container.replaceChildren();
+    const container = $("#sessions");
+    if (!container) return;
 
-  const sorted = [...sessions].sort((a, b) => b.updatedAt - a.updatedAt);
+    container.replaceChildren();
 
-  for (const session of sorted) {
-    const item = document.createElement('div');
-    item.className = 'session-item' +
-      (session.id === currentSessionId ? ' active' : '');
+    sessions.forEach((session) => {
+        const item = document.createElement("div");
+        item.className = "session" + (session.id === activeSessionId ? " active" : "");
 
-    const open = document.createElement('button');
-    open.type = 'button';
-    open.className = 'session-open';
-    open.style.cssText =
-      'display:flex;align-items:center;gap:9px;flex:1;min-width:0;' +
-      'border:0;background:transparent;padding:0;text-align:left;color:inherit;';
+        const icon = document.createElement("span");
+        icon.className = "session-icon";
+        icon.textContent = "▤";
 
-    const icon = document.createElement('span');
-    icon.className = 'session-icon';
-    icon.textContent = '▤';
+        const title = document.createElement("span");
+        title.className = "session-title";
+        title.textContent = session.title;
 
-    const title = document.createElement('span');
-    title.className = 'session-title';
-    title.textContent = session.title || 'New conversation';
+        const remove = document.createElement("button");
+        remove.type = "button";
+        remove.className = "session-delete";
+        remove.title = "Delete conversation";
+        remove.setAttribute("aria-label", "Delete conversation");
+        remove.textContent = "×";
+        remove.addEventListener("click", (event) => {
+            event.stopPropagation();
+            deleteSession(session.id);
+        });
 
-    open.append(icon, title);
+        item.append(icon, title, remove);
 
-    open.addEventListener('click', () => {
-      currentSessionId = session.id;
-      localStorage.setItem(ACTIVE_SESSION_KEY, currentSessionId);
+        item.addEventListener("click", () => {
+            if (activeSessionId === session.id) return;
+            activeSessionId = session.id;
+            renderAll();
+        });
 
-      const selected = getCurrentSession();
-      history = selected ? [...selected.messages] : [];
-
-      renderSessions();
-      renderCurrentSession();
+        container.append(item);
     });
-
-    const remove = document.createElement('button');
-    remove.type = 'button';
-    remove.className = 'session-delete';
-    remove.textContent = '×';
-    remove.title = 'Delete conversation';
-    remove.setAttribute('aria-label', 'Delete conversation');
-
-    remove.addEventListener('click', (event) => {
-      event.stopPropagation();
-
-      sessions = sessions.filter((s) => s.id !== session.id);
-
-      if (currentSessionId === session.id) {
-        if (sessions.length > 0) {
-          currentSessionId = sessions[0].id;
-          history = [...sessions[0].messages];
-        } else {
-          currentSessionId = null;
-          history = [];
-        }
-      }
-
-      if (currentSessionId) {
-        localStorage.setItem(ACTIVE_SESSION_KEY, currentSessionId);
-      } else {
-        localStorage.removeItem(ACTIVE_SESSION_KEY);
-      }
-
-      saveSessions();
-
-      if (!currentSessionId) {
-        createSession();
-      } else {
-        renderSessions();
-        renderCurrentSession();
-      }
-    });
-
-    item.append(open, remove);
-    container.append(item);
-  }
 }
 
-/* ---------------- Chat rendering ---------------- */
-
-function scrollDown() {
-  const messages = $('#messages');
-  messages.scrollTop = messages.scrollHeight;
-}
-
-function createWelcome() {
-  const welcome = document.createElement('div');
-  welcome.className = 'welcome intro';
-
-  const icon = document.createElement('div');
-  icon.className = 'welcome-icon';
-  icon.textContent = '✦';
-
-  const eyebrow = document.createElement('p');
-  eyebrow.className = 'eyebrow';
-  eyebrow.textContent = 'YOUR DOCUMENTS, UNDERSTOOD';
-
-  const heading = document.createElement('h2');
-  heading.textContent = 'What would you like to know?';
-
-  const description = document.createElement('p');
-  description.className = 'welcome-description';
-  description.textContent =
-    "Upload your documents and ask questions. I'll retrieve relevant " +
-    'information and provide answers with source references.';
-
-  const suggestions = document.createElement('div');
-  suggestions.className = 'suggestions';
-
-  const questions = [
-    ['↗', 'Summarize my documents',
-      'Summarize the key points in my documents.'],
-    ['⌕', 'Find important topics',
-      'What are the most important topics in the documents?'],
-    ['✧', 'Explain key concepts',
-      'Explain the main concepts in simple language.']
-  ];
-
-  for (const [symbol, label, question] of questions) {
-    const button = document.createElement('button');
-    button.type = 'button';
-    button.className = 'suggestion';
-    button.dataset.question = question;
-
-    const mark = document.createElement('span');
-    mark.textContent = symbol;
-
-    button.append(mark, document.createTextNode(label));
-    suggestions.append(button);
-  }
-
-  welcome.append(icon, eyebrow, heading, description, suggestions);
-  return welcome;
-}
+/* =====================================================
+   SOURCES
+===================================================== */
 
 function renderSources(wrap, sources) {
-  if (!Array.isArray(sources) || sources.length === 0) return;
+    if (!Array.isArray(sources) || sources.length === 0) return;
 
-  const details = document.createElement('details');
-  details.className = 'sources';
+    const details = document.createElement("details");
+    details.className = "sources";
 
-  const summary = document.createElement('summary');
-  summary.textContent = 'Sources (' + sources.length + ')';
-  details.append(summary);
+    const summary = document.createElement("summary");
+    summary.textContent = `Sources (${sources.length})`;
+    details.append(summary);
 
-  for (const source of sources) {
-    const item = document.createElement('div');
-    item.className = 'source';
+    sources.forEach((source) => {
+        const item = document.createElement("div");
+        item.className = "source";
 
-    const title = document.createElement('span');
-    title.className = 'src-name';
-    title.textContent =
-      '[' + source.index + '] ' + (source.source || 'Document');
+        const title = document.createElement("div");
+        title.className = "src-name";
+        title.textContent = `[${source.index}] ${source.source}`;
 
-    const snippet = document.createElement('p');
-    snippet.textContent = source.snippet || '';
+        const snippet = document.createElement("p");
+        snippet.textContent = source.snippet || "";
 
-    item.append(title, snippet);
-    details.append(item);
-  }
-
-  wrap.append(details);
-}
-
-function renderMessage(message) {
-  const wrap = document.createElement('div');
-  wrap.className = 'msg ' + message.role;
-
-  const who = document.createElement('div');
-  who.className = 'who';
-  who.textContent = message.role === 'user' ? 'You' : 'RAG Assistant';
-
-  const body = document.createElement('div');
-  body.className = 'body';
-  body.textContent = message.text || '';
-
-  wrap.append(who, body);
-
-  if (message.role === 'assistant' && message.sources) {
-    renderSources(wrap, message.sources);
-  }
-
-  if (message.error) {
-    wrap.classList.add('error');
-  }
-
-  return wrap;
-}
-
-function renderCurrentSession() {
-  const container = $('#messages');
-  container.replaceChildren();
-
-  const session = getCurrentSession();
-
-  if (!session) {
-    $('#chat-title').textContent = 'New conversation';
-    container.append(createWelcome());
-    return;
-  }
-
-  $('#chat-title').textContent = session.title || 'New conversation';
-
-  history = [...(session.messages || [])];
-
-  if (history.length === 0) {
-    container.append(createWelcome());
-    return;
-  }
-
-  for (const message of history) {
-    container.append(renderMessage(message));
-  }
-
-  scrollDown();
-}
-
-function addMessage(role, text, sources = []) {
-  const session = getCurrentSession();
-  if (!session) return null;
-
-  const message = { role, text, sources };
-
-  history.push(message);
-  session.messages = history;
-
-  const intro = document.querySelector('.intro');
-  if (intro) intro.remove();
-
-  const wrap = renderMessage(message);
-  $('#messages').append(wrap);
-
-  saveCurrentSession();
-  scrollDown();
-
-  return { wrap, body: wrap.querySelector('.body'), message };
-}
-
-/* ---------------- Document upload ---------------- */
-
-async function uploadFiles(files) {
-  if (files.length === 0 || isUploading) return;
-
-  isUploading = true;
-  $('#attach-btn').disabled = true;
-
-  const btn = $('#ask-btn');
-  btn.disabled = true;
-
-  let successful = 0;
-
-  try {
-    for (const file of files) {
-      setUploadStatus('Uploading and indexing "' + file.name + '"...');
-
-      const form = new FormData();
-      form.append('file', file);
-
-      const response = await fetch(API + '/api/documents', {
-        method: 'POST',
-        body: form
-      });
-
-      if (!response.ok) {
-        throw new Error('"' + file.name + '": ' + await errorText(response));
-      }
-
-      const result = await response.json();
-
-      const docs = loadDocs().filter((d) => d.source !== result.source);
-      docs.unshift(result);
-      saveDocs(docs);
-
-      successful++;
-
-      setUploadStatus(
-        'Indexed "' + result.source + '" (' + result.chunks + ' passages).'
-      );
-
-      updateDocumentStatus();
-    }
-
-    if (successful > 0) {
-      setUploadStatus(
-        successful + (successful === 1
-          ? ' document indexed successfully.'
-          : ' documents indexed successfully.')
-      );
-    }
-  } catch (error) {
-    const message = error instanceof TypeError
-      ? networkMessage()
-      : error.message;
-
-    setUploadStatus(message, true);
-  } finally {
-    isUploading = false;
-    $('#attach-btn').disabled = false;
-    btn.disabled = false;
-    $('#file').value = '';
-    $('#question').focus();
-  }
-}
-
-$('#attach-btn').addEventListener('click', () => {
-  if (!isUploading && !isAsking) {
-    $('#file').click();
-  }
-});
-
-$('#file').addEventListener('change', async (event) => {
-  const files = Array.from(event.target.files || []);
-
-  const allowed = ['pdf', 'docx', 'txt', 'md'];
-  const validFiles = [];
-  const invalidFiles = [];
-
-  for (const file of files) {
-    const extension = file.name.split('.').pop().toLowerCase();
-
-    if (allowed.includes(extension)) {
-      validFiles.push(file);
-    } else {
-      invalidFiles.push(file.name);
-    }
-  }
-
-  if (invalidFiles.length > 0) {
-    setUploadStatus(
-      'Unsupported file type: ' + invalidFiles.join(', '),
-      true
-    );
-  }
-
-  if (validFiles.length > 0) {
-    await uploadFiles(validFiles);
-  }
-
-  event.target.value = '';
-});
-
-/* ---------------- Server-sent events ---------------- */
-
-function parseSse(block) {
-  let event = 'message';
-  const data = [];
-
-  for (const line of block.split(/\r?\n/)) {
-    if (line.startsWith('event:')) {
-      event = line.slice(6).trim();
-    } else if (line.startsWith('data:')) {
-      data.push(line.slice(5).trimStart());
-    }
-  }
-
-  if (data.length === 0) return null;
-
-  try {
-    return { event, data: JSON.parse(data.join('\n')) };
-  } catch {
-    return null;
-  }
-}
-
-async function askQuestion(question) {
-  if (!question || isAsking || isUploading) return;
-
-  if (!getCurrentSession()) {
-    createSession();
-  }
-
-  isAsking = true;
-
-  const input = $('#question');
-  const askButton = $('#ask-btn');
-  const attachButton = $('#attach-btn');
-
-  input.value = '';
-  askButton.disabled = true;
-  attachButton.disabled = true;
-
-  const session = getCurrentSession();
-  const isFirstMessage = session && session.messages.length === 0;
-
-  addMessage('user', question);
-
-  if (isFirstMessage) {
-    updateSessionTitle(question);
-    $('#chat-title').textContent = getCurrentSession().title;
-  }
-
-  const answer = addMessage('assistant', 'Searching your documents...');
-
-  let responseText = '';
-  let started = false;
-  let sources = [];
-
-  try {
-    const response = await fetch(API + '/api/chat/stream', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Accept: 'text/event-stream'
-      },
-      body: JSON.stringify({
-        question,
-        history: history
-          .filter((m) => m.role === 'user' || m.role === 'assistant')
-          .slice(0, -2)
-          .slice(-6)
-          .map(({ role, text }) => ({
-            role,
-            content: text
-          }))
-      })
+        item.append(title, snippet);
+        details.append(item);
     });
 
-    if (!response.ok) {
-      throw new Error(await errorText(response));
-    }
-
-    if (!response.body) {
-      throw new Error('Your browser does not support response streaming.');
-    }
-
-    const reader = response.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = '';
-
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-
-      buffer += decoder.decode(value, { stream: true });
-
-      let index;
-      while ((index = buffer.indexOf('\n\n')) >= 0) {
-        const block = buffer.slice(0, index);
-        buffer = buffer.slice(index + 2);
-
-        const event = parseSse(block);
-        if (!event) continue;
-
-        if (event.event === 'sources') {
-          sources = Array.isArray(event.data) ? event.data : [];
-
-          const existing = answer.wrap.querySelector('.sources');
-          if (existing) existing.remove();
-
-          renderSources(answer.wrap, sources);
-          answer.message.sources = sources;
-          saveCurrentSession();
-        } else if (event.event === 'token') {
-          if (!started) {
-            answer.body.textContent = '';
-            started = true;
-          }
-
-          responseText += event.data.t || '';
-          answer.body.textContent = responseText;
-
-          answer.message.text = responseText;
-          scrollDown();
-        } else if (event.event === 'error') {
-          throw new Error(event.data.message || 'The server returned an error.');
-        }
-      }
-    }
-
-    if (!started && !responseText) {
-      answer.body.textContent = 'No answer was returned.';
-    }
-
-    answer.message.text = responseText || answer.body.textContent;
-    answer.message.sources = sources;
-    saveCurrentSession();
-
-  } catch (error) {
-    answer.wrap.classList.add('error');
-
-    const message = error instanceof TypeError
-      ? networkMessage()
-      : error.message;
-
-    answer.body.textContent =
-      (responseText ? responseText + '\n\n' : '') + message;
-
-    answer.message.text = answer.body.textContent;
-    answer.message.error = true;
-    saveCurrentSession();
-
-  } finally {
-    isAsking = false;
-    askButton.disabled = false;
-    attachButton.disabled = false;
-    input.focus();
-  }
-}
-
-/* ---------------- Chat form ---------------- */
-
-$('#chat-form').addEventListener('submit', async (event) => {
-  event.preventDefault();
-
-  const question = $('#question').value.trim();
-  if (!question) return;
-
-  await askQuestion(question);
-});
-
-$('#messages').addEventListener('click', async (event) => {
-  const suggestion = event.target.closest('[data-question]');
-  if (!suggestion) return;
-
-  await askQuestion(suggestion.dataset.question);
-});
-
-/* ---------------- New chat ---------------- */
-
-$('#new-chat').addEventListener('click', () => {
-  if (isAsking || isUploading) return;
-  createSession();
-});
-
-/* ---------------- Initialize ---------------- */
-
-function initializeApp() {
-  initializeTheme();
-  updateDocumentStatus();
-
-  if (!currentSessionId || !sessions.some((s) => s.id === currentSessionId)) {
-    if (sessions.length > 0) {
-      currentSessionId = sessions[0].id;
-      localStorage.setItem(ACTIVE_SESSION_KEY, currentSessionId);
+    /* Keep the sources above the time stamp. */
+    const time = wrap.querySelector(".message-time");
+    if (time) {
+        wrap.insertBefore(details, time);
     } else {
-      createSession();
+        wrap.append(details);
     }
-  }
-
-  const session = getCurrentSession();
-  history = session ? [...session.messages] : [];
-
-  renderSessions();
-  renderCurrentSession();
 }
 
-initializeApp();
+/* =====================================================
+   MESSAGE RENDERING
+===================================================== */
+
+function renderMessage(message) {
+    const wrap = document.createElement("div");
+    wrap.className = `msg ${message.role}`;
+    wrap.dataset.messageId = message.id;
+
+    const who = document.createElement("div");
+    who.className = "who";
+    who.textContent = message.role === "user" ? "You" : "RAG Assistant";
+
+    const body = document.createElement("div");
+    body.className = "body";
+    body.textContent = message.content || "";
+
+    wrap.append(who, body);
+
+    const time = document.createElement("div");
+    time.className = "message-time";
+    time.textContent = formatDateTime(message.timestamp);
+    wrap.append(time);
+
+    if (message.sources && message.sources.length) {
+        renderSources(wrap, message.sources);
+    }
+
+    return wrap;
+}
+
+function renderMessages() {
+    const container = $("#messages");
+    if (!container) return;
+
+    container.replaceChildren();
+
+    const session = currentSession();
+
+    if (!session || session.messages.length === 0) {
+        const welcome = document.createElement("div");
+        welcome.className = "welcome";
+
+        const icon = document.createElement("div");
+        icon.className = "welcome-icon";
+        icon.textContent = "✦";
+
+        const heading = document.createElement("h2");
+        heading.textContent = "How can I help you today?";
+
+        const paragraph = document.createElement("p");
+        paragraph.textContent =
+            "Upload your documents and ask questions. " +
+            "I'll find relevant information from your files.";
+
+        welcome.append(icon, heading, paragraph);
+        container.append(welcome);
+        return;
+    }
+
+    session.messages.forEach((message) => {
+        container.append(renderMessage(message));
+    });
+
+    scrollDown();
+}
+
+function scrollDown() {
+    const messages = $("#messages");
+    if (messages) {
+        messages.scrollTop = messages.scrollHeight;
+    }
+}
+
+/* =====================================================
+   DOCUMENT LIST
+===================================================== */
+
+function renderDocuments() {
+    const container = $("#upload-list");
+    if (!container) return;
+
+    container.replaceChildren();
+
+    const session = currentSession();
+    if (!session) return;
+
+    session.docs.forEach((doc) => {
+        const card = document.createElement("div");
+        card.className = "upload-card";
+
+        const info = document.createElement("div");
+        info.className = "upload-info";
+
+        const filename = document.createElement("span");
+        filename.className = "upload-filename";
+        filename.textContent = "📄 " + doc.source;
+
+        const status = document.createElement("span");
+        status.className = "upload-status";
+
+        if (doc.status === "done") {
+            status.textContent = `Indexed ${doc.chunks} passages ✓`;
+        } else {
+            status.textContent = doc.statusText || "Uploading...";
+        }
+        if (doc.status === "error") {
+            status.classList.add("error");
+        }
+
+        info.append(filename, status);
+
+        const track = document.createElement("div");
+        track.className = "progress-track";
+
+        const bar = document.createElement("div");
+        bar.className = "progress-bar";
+
+        if (doc.status === "indexing") {
+            bar.classList.add("indeterminate");
+        } else {
+            bar.style.width = `${doc.progress || 0}%`;
+        }
+        if (doc.status === "done") {
+            bar.style.width = "100%";
+        }
+        if (doc.status === "error") {
+            bar.classList.add("error");
+        }
+
+        track.append(bar);
+
+        const actions = document.createElement("div");
+        actions.className = "upload-actions";
+
+        const removeButton = document.createElement("button");
+        removeButton.type = "button";
+        removeButton.className = "remove-document";
+        removeButton.textContent = "Remove";
+        removeButton.disabled = doc.status === "uploading" || doc.status === "indexing";
+        removeButton.addEventListener("click", () => {
+            removeDocument(session.id, doc.source);
+        });
+
+        actions.append(removeButton);
+
+        card.append(info, actions, track);
+        container.append(card);
+    });
+}
+
+/* =====================================================
+   DOCUMENT UPLOAD
+===================================================== */
+
+function updateDocument(sessionId, source, updates) {
+    const session = findSession(sessionId);
+    if (!session) return;
+
+    const doc = session.docs.find((item) => item.source === source);
+    if (!doc) return;
+
+    Object.assign(doc, updates);
+    saveSessions();
+
+    if (activeSessionId === sessionId) {
+        renderDocuments();
+    }
+}
+
+function uploadFile(file) {
+    const session = currentSession();
+    if (!session) return;
+
+    const sessionId = session.id;
+
+    const existing = session.docs.find((doc) => doc.source === file.name);
+
+    if (existing && existing.status !== "error") {
+        alert("This filename is already uploaded in this conversation.");
+        return;
+    }
+    if (existing) {
+        /* A failed earlier attempt: replace it with the new one. */
+        session.docs = session.docs.filter((doc) => doc !== existing);
+    }
+
+    session.docs.push({
+        source: file.name,
+        chunks: 0,
+        progress: 0,
+        status: "uploading",
+        statusText: "Uploading 0%"
+    });
+
+    saveSessions();
+    renderDocuments();
+
+    const formData = new FormData();
+    formData.append("file", file);
+    formData.append("sessionId", sessionId);
+
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", `${API}/api/documents`);
+
+    /* Real browser upload progress */
+    xhr.upload.addEventListener("progress", (event) => {
+        if (!event.lengthComputable) return;
+
+        const percentage = Math.round((event.loaded / event.total) * 100);
+
+        updateDocument(sessionId, file.name, {
+            progress: percentage,
+            status: "uploading",
+            statusText: `Uploading ${percentage}%`
+        });
+    });
+
+    /* The file reached the backend. It still has to be read, split and indexed. */
+    xhr.upload.addEventListener("load", () => {
+        updateDocument(sessionId, file.name, {
+            progress: 100,
+            status: "indexing",
+            statusText: "Processing and indexing..."
+        });
+    });
+
+    xhr.addEventListener("load", () => {
+        let result = null;
+        try {
+            result = JSON.parse(xhr.responseText);
+        } catch {
+            /* empty or invalid response */
+        }
+
+        if (xhr.status >= 200 && xhr.status < 300 && result) {
+            updateDocument(sessionId, file.name, {
+                source: result.source || file.name,
+                chunks: result.chunks || 0,
+                progress: 100,
+                status: "done",
+                statusText: "Indexed"
+            });
+        } else {
+            const message = (result && (result.error || result.message)) || `Upload failed (${xhr.status})`;
+            updateDocument(sessionId, file.name, {
+                status: "error",
+                statusText: message
+            });
+        }
+    });
+
+    xhr.addEventListener("error", () => {
+        updateDocument(sessionId, file.name, {
+            status: "error",
+            statusText: "Cannot reach the backend. Is it running?"
+        });
+    });
+
+    xhr.addEventListener("abort", () => {
+        updateDocument(sessionId, file.name, {
+            status: "error",
+            statusText: "Upload cancelled"
+        });
+    });
+
+    xhr.send(formData);
+}
+
+const attachButton = $("#attach-btn");
+const fileInput = $("#file");
+
+if (attachButton && fileInput) {
+    attachButton.addEventListener("click", () => fileInput.click());
+
+    fileInput.addEventListener("change", (event) => {
+        Array.from(event.target.files || []).forEach((file) => uploadFile(file));
+        event.target.value = "";
+    });
+}
+
+/* =====================================================
+   REMOVE DOCUMENT
+===================================================== */
+
+async function removeDocument(sessionId, source) {
+    const session = findSession(sessionId);
+    if (!session) return;
+
+    const doc = session.docs.find((item) => item.source === source);
+    if (!doc) return;
+
+    /* A failed upload exists only in this browser, so no server call is needed. */
+    if (doc.status === "error") {
+        session.docs = session.docs.filter((item) => item !== doc);
+        saveSessions();
+        if (activeSessionId === sessionId) renderDocuments();
+        return;
+    }
+
+    if (doc.status !== "done") return;
+
+    if (!confirm(`Remove "${source}" from this conversation?`)) return;
+
+    try {
+        const url =
+            `${API}/api/documents` +
+            `?source=${encodeURIComponent(source)}` +
+            `&sessionId=${encodeURIComponent(sessionId)}`;
+
+        const response = await fetch(url, { method: "DELETE" });
+
+        if (!response.ok) {
+            throw new Error(`Could not remove document (${response.status}).`);
+        }
+
+        session.docs = session.docs.filter((item) => item.source !== source);
+        saveSessions();
+
+        if (activeSessionId === sessionId) renderDocuments();
+
+    } catch (error) {
+        alert(error.message || "Document removal failed.");
+    }
+}
+
+/* =====================================================
+   CHAT MESSAGE HELPERS
+===================================================== */
+
+function setChatTitle() {
+    const session = currentSession();
+    const title = $("#chat-title");
+    if (title) {
+        title.textContent = (session && session.title) || "New conversation";
+    }
+}
+
+function addMessage(sessionId, role, content, sources = []) {
+    const session = findSession(sessionId);
+    if (!session) return null;
+
+    const message = {
+        id: newId(),
+        role,
+        content,
+        sources,
+        timestamp: new Date().toISOString()
+    };
+
+    session.messages.push(message);
+
+    if (role === "user" && session.title === "New conversation") {
+        session.title = content.length > 35 ? content.substring(0, 35) + "..." : content;
+    }
+
+    saveSessions();
+
+    if (activeSessionId === sessionId) {
+        setChatTitle();
+        renderSessions();
+        renderMessages();
+    }
+
+    return message;
+}
+
+/* Changes one message on screen without rebuilding the whole chat. */
+function updateMessage(sessionId, messageId, updates) {
+    const session = findSession(sessionId);
+    if (!session) return;
+
+    const message = session.messages.find((item) => item.id === messageId);
+    if (!message) return;
+
+    Object.assign(message, updates);
+    saveSessions();
+
+    if (activeSessionId !== sessionId) return;
+
+    const container = $("#messages");
+    if (!container) return;
+
+    const element = Array.from(container.querySelectorAll(".msg"))
+        .find((el) => el.dataset.messageId === messageId);
+
+    if (!element) {
+        renderMessages();
+        return;
+    }
+
+    if (Object.prototype.hasOwnProperty.call(updates, "content")) {
+        const body = element.querySelector(".body");
+        if (body) body.textContent = message.content || "";
+    }
+
+    if (Object.prototype.hasOwnProperty.call(updates, "sources")) {
+        const old = element.querySelector(".sources");
+        if (old) old.remove();
+        renderSources(element, message.sources);
+    }
+
+    if (Object.prototype.hasOwnProperty.call(updates, "timestamp")) {
+        const time = element.querySelector(".message-time");
+        if (time) time.textContent = formatDateTime(message.timestamp);
+    }
+
+    scrollDown();
+}
+
+/* =====================================================
+   SSE PARSING
+===================================================== */
+
+/* Turns one block ("event: x" + "data: {...}") into { event, data }. */
+function parseSse(block) {
+    let event = "message";
+    const data = [];
+
+    for (const line of block.split("\n")) {
+        if (line.startsWith("event:")) {
+            event = line.slice(6).trim();
+        } else if (line.startsWith("data:")) {
+            data.push(line.slice(5).trimStart());
+        }
+    }
+
+    if (data.length === 0) return null;
+
+    try {
+        return { event, data: JSON.parse(data.join("\n")) };
+    } catch {
+        return null;
+    }
+}
+
+/* =====================================================
+   CHAT
+===================================================== */
+
+const chatForm = $("#chat-form");
+
+if (chatForm) {
+    chatForm.addEventListener("submit", async (event) => {
+        event.preventDefault();
+
+        if (sending) return;
+
+        const input = $("#question");
+        const askButton = $("#ask-btn");
+        const question = input.value.trim();
+        if (!question) return;
+
+        const session = currentSession();
+        if (!session) return;
+
+        const sessionId = session.id;
+
+        /* Only finished messages of THIS conversation are sent as history. */
+        const history = session.messages
+            .filter((m) => m.content && m.content !== SEARCHING_TEXT)
+            .slice(-12)
+            .map((m) => ({ role: m.role, content: m.content }));
+
+        sending = true;
+        if (askButton) askButton.disabled = true;
+        input.value = "";
+
+        const userMessage = addMessage(sessionId, "user", question);
+        const answer = addMessage(sessionId, "assistant", SEARCHING_TEXT);
+
+        if (!userMessage || !answer) {
+            sending = false;
+            if (askButton) askButton.disabled = false;
+            return;
+        }
+
+        let responseText = "";
+        let receivedToken = false;
+
+        try {
+            const response = await fetch(`${API}/api/chat/stream`, {
+                method: "POST",
+                headers: {
+                    "Content-Type": "application/json",
+                    "Accept": "text/event-stream"
+                },
+                body: JSON.stringify({ question, sessionId, history })
+            });
+
+            if (!response.ok) {
+                throw new Error((await errorText(response)) || `Chat request failed (${response.status})`);
+            }
+            if (!response.body) {
+                throw new Error("Streaming is not supported by this response.");
+            }
+
+            const reader = response.body.getReader();
+            const decoder = new TextDecoder();
+            let buffer = "";
+
+            while (true) {
+                const { done, value } = await reader.read();
+                if (done) break;
+
+                buffer += decoder.decode(value, { stream: true });
+                buffer = buffer.replace(/\r\n/g, "\n"); /* LF and CRLF separators */
+
+                let index;
+                while ((index = buffer.indexOf("\n\n")) >= 0) {
+                    const block = buffer.slice(0, index);
+                    buffer = buffer.slice(index + 2);
+
+                    const evt = parseSse(block);
+                    if (!evt) continue;
+
+                    if (evt.event === "sources") {
+                        updateMessage(sessionId, answer.id, { sources: evt.data });
+
+                    } else if (evt.event === "token") {
+                        receivedToken = true;
+                        responseText += evt.data.t || "";
+                        updateMessage(sessionId, answer.id, { content: responseText });
+
+                    } else if (evt.event === "error") {
+                        throw new Error(evt.data.message || "AI response failed.");
+                    }
+                }
+            }
+
+            /* Handle a last event left in the buffer. */
+            if (buffer.trim()) {
+                const evt = parseSse(buffer);
+                if (evt && evt.event === "error") {
+                    throw new Error(evt.data.message || "AI response failed.");
+                }
+                if (evt && evt.event === "token") {
+                    receivedToken = true;
+                    responseText += evt.data.t || "";
+                }
+                if (evt && evt.event === "sources") {
+                    updateMessage(sessionId, answer.id, { sources: evt.data });
+                }
+            }
+
+            if (!receivedToken) {
+                responseText = "No response received.";
+            }
+
+            updateMessage(sessionId, answer.id, {
+                content: responseText,
+                timestamp: new Date().toISOString()
+            });
+
+        } catch (error) {
+            const reason = error instanceof TypeError
+                ? "Cannot reach the backend. Is it running?"
+                : error.message || "Something went wrong.";
+
+            updateMessage(sessionId, answer.id, {
+                content: responseText ? `${responseText}\n\n${reason}` : reason,
+                timestamp: new Date().toISOString()
+            });
+
+        } finally {
+            sending = false;
+            if (askButton) askButton.disabled = false;
+            if (activeSessionId === sessionId) input.focus();
+        }
+    });
+}
+
+/* =====================================================
+   NEW CONVERSATION
+===================================================== */
+
+const newChatButton = $("#new-chat");
+
+if (newChatButton) {
+    newChatButton.addEventListener("click", () => {
+        createSession();
+        const input = $("#question");
+        if (input) input.focus();
+    });
+}
+
+/* =====================================================
+   THEME
+===================================================== */
+
+function applyTheme(theme) {
+    const isLight = theme === "light";
+
+    document.body.classList.toggle("light", isLight);
+
+    const button = $("#theme-toggle");
+    if (button) {
+        button.textContent = isLight ? "☾ Dark mode" : "☀ Light mode";
+    }
+
+    localStorage.setItem(THEME_KEY, isLight ? "light" : "dark");
+}
+
+const themeButton = $("#theme-toggle");
+
+if (themeButton) {
+    themeButton.addEventListener("click", () => {
+        const isLight = document.body.classList.contains("light");
+        applyTheme(isLight ? "dark" : "light");
+    });
+}
+
+/* =====================================================
+   RENDER ALL + START
+===================================================== */
+
+function renderAll() {
+    setChatTitle();
+    renderSessions();
+    renderMessages();
+    renderDocuments();
+}
+
+applyTheme(localStorage.getItem(THEME_KEY) || "dark");
+
+if (sessions.length === 0) {
+    createSession();
+} else {
+    activeSessionId = sessions[0].id;
+    saveSessions();
+    renderAll();
+}

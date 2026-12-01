@@ -14,17 +14,21 @@ public class DocumentController {
         this.ingestion = ingestion;
     }
 
-    /** Upload one file (PDF, DOCX, TXT, MD) and index it. */
     @PostMapping(consumes = "multipart/form-data")
     @ResponseStatus(HttpStatus.CREATED)
-    public IngestionService.IngestResult upload(@RequestParam("file") MultipartFile file) {
-        return ingestion.ingest(file);
+    public IngestionService.IngestResult upload(
+            @RequestParam("file") MultipartFile file,
+            @RequestParam("sessionId") String sessionId) {
+
+        return ingestion.ingest(file, sessionId);
     }
 
-    /** Remove every chunk that came from this file name. */
     @DeleteMapping
     @ResponseStatus(HttpStatus.NO_CONTENT)
-    public void delete(@RequestParam("source") String source) {
-        ingestion.deleteBySource(source);
+    public void delete(
+            @RequestParam("source") String source,
+            @RequestParam("sessionId") String sessionId) {
+
+        ingestion.deleteBySource(source, sessionId);
     }
 }
