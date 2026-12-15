@@ -8,6 +8,9 @@
      DELETE /api/documents            remove one file from ONE conversation
      POST   /api/chat/stream          ask a question inside ONE conversation (answer streams back)
      DELETE /api/sessions/{id}        delete everything a conversation uploaded
+
+   If the server cannot delete (for example it is offline), you are asked whether to remove
+   the item from this list anyway, so you are never stuck.
 ===================================================== */
 
 const API = window.APP_CONFIG.API_BASE;
@@ -136,8 +139,17 @@ async function deleteSession(sessionId) {
                 throw new Error(await errorText(response));
             }
         } catch (error) {
-            alert("Could not delete this conversation's documents from the server. Please try again.\n" + (error.message || ""));
-            return;
+            const reason = error instanceof TypeError
+                ? "Cannot reach the backend. Is it running?"
+                : (error.message || "unknown error");
+
+            /* Never leave the user stuck: allow removing it from the list anyway. */
+            const goOn = confirm(
+                "The server could not delete this conversation's documents:\n" +
+                reason +
+                "\n\nDelete the conversation from this list anyway?"
+            );
+            if (!goOn) return;
         }
     }
 
@@ -551,7 +563,8 @@ async function removeDocument(sessionId, source) {
         const response = await fetch(url, { method: "DELETE" });
 
         if (!response.ok) {
-            throw new Error(`Could not remove document (${response.status}).`);
+            const detail = await errorText(response);
+            throw new Error(`Could not remove document (${response.status}). ${detail || ""}`.trim());
         }
 
         session.docs = session.docs.filter((item) => item.source !== source);
@@ -560,7 +573,22 @@ async function removeDocument(sessionId, source) {
         if (activeSessionId === sessionId) renderDocuments();
 
     } catch (error) {
-        alert(error.message || "Document removal failed.");
+        const reason = error instanceof TypeError
+            ? "Cannot reach the backend. Is it running?"
+            : (error.message || "Document removal failed.");
+
+        /* Never leave the user stuck: allow removing it from the list anyway. */
+        const removeAnyway = confirm(
+            "The server could not delete this document's indexed data:\n" +
+            reason +
+            "\n\nRemove it from this list anyway?"
+        );
+
+        if (removeAnyway) {
+            session.docs = session.docs.filter((item) => item.source !== source);
+            saveSessions();
+            if (activeSessionId === sessionId) renderDocuments();
+        }
     }
 }
 

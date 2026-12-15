@@ -13,11 +13,14 @@ import org.springframework.stereotype.Service;
 import org.springframework.util.StringUtils;
 import org.springframework.web.multipart.MultipartFile;
 import org.springframework.web.server.ResponseStatusException;
+import org.springframework.ai.vectorstore.SearchRequest;
 
 import java.io.IOException;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
+import java.util.Set;
 
 @Service
 public class IngestionService {
@@ -118,6 +121,35 @@ public class IngestionService {
         }
     }
 
+/** Azure cannot delete by filter, so find the chunk ids first, then delete by id.
+ *  source == null deletes the whole conversation. */
+private void deleteChunks(String sessionId, String source) {
+    FilterExpressionBuilder b = new FilterExpressionBuilder();
+    var filter = (source == null)
+            ? b.eq("sessionId", sessionId).build()
+            : b.and(b.eq("sessionId", sessionId), b.eq("source", source)).build();
+
+    Set<String> deleted = new HashSet<>();
+    for (int round = 0; round < 20; round++) {
+        List<Document> found = vectorStore.similaritySearch(SearchRequest.builder()
+                .query(source == null ? "document" : source)
+                .topK(100)
+                .similarityThreshold(0.0)
+                .filterExpression(filter)
+                .build());
+        if (found == null || found.isEmpty()) return;
+
+        List<String> ids = found.stream()
+                .map(Document::getId)
+                .filter(id -> !deleted.contains(id))
+                .toList();
+        if (ids.isEmpty()) return;
+
+        vectorStore.delete(ids);   // delete by id IS supported
+        deleted.addAll(ids);
+    }
+}
+
     /**
      * Delete a document only when both its source and session ID match.
      */
@@ -146,6 +178,8 @@ public class IngestionService {
                     HttpStatus.BAD_REQUEST, "Invalid session ID");
         }
     }
+
+    
 
     static String safeName(String name) {
         return name.replaceAll("[^A-Za-z0-9._ -]", "_");
